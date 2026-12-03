@@ -213,7 +213,7 @@ begin
       Exit(Count);
     end;
     Inc(Result, Count);
-    Dec(Size, Result);
+    Dec(Size, Count);
   end;
 end;
 
@@ -266,10 +266,12 @@ type
   // Output buffer
     BuffSizes  : TSecPkgContextStreamSizes;
     SendBuffer : array of Byte;
+  // Server sent close_notify
+    Closed     : Boolean;
     function Start: Boolean;
     procedure Clean;
     function Read: Integer;
-    function ReadLoop: Integer;
+    function ReadLoop(ReadFirst: Boolean = True): Integer;
     function InitBuffer: Boolean;
     function GetClientCredentials: Boolean;
     function VerifyServer: Boolean;
@@ -381,7 +383,7 @@ begin
   SetLength(RecvBuffer, IO_BUFFER_SIZE);
   RecvCount := 0;
   {$IFDEF LOG}WriteLn('[SSL] ReadLoop');{$ENDIF}
-  if ReadLoop < 0 then
+  if ReadLoop <= 0 then
     Exit;
 
   if VerifyServer = False then
@@ -442,6 +444,9 @@ begin
     DataCount := 0;
     DataStart := 0;
 
+    if Closed then
+      Exit(0);
+
     if (RecvCount = 0) and (timeOut > 0) then
     begin
       FD_ZERO(FDread);
@@ -490,7 +495,10 @@ begin
         SSPError := Error;
         SSLError := 'DecryptMessage returns SEC_I_CONTEXT_EXPIRED';
       {$IFDEF LOG}WriteLn(SSLError);{$ENDIF}
-        Exit(-1);
+        // Graceful close (close_notify), not an error
+        Closed := True;
+        RecvCount := 0;
+        Exit(0);
       end;
 
       RecvCount := 0;
@@ -521,8 +529,11 @@ begin
       if Error = SEC_I_RENEGOTIATE then
       begin
       {$IFDEF LOG}WriteLn('SEC_I_RENEGOTIATE');{$ENDIF}
-        if ReadLoop <= 0 then
+        // TLS 1.3 post-handshake message (e.g. NewSessionTicket): feed the
+        // buffered data back to InitializeSecurityContext, then carry on
+        if ReadLoop(False) <= 0 then
           Exit(-1);
+        Error := SEC_E_OK;
       end;
 
       if Error <> SEC_E_OK then
@@ -534,7 +545,7 @@ begin
   end;
 end;
 
-function TSSLInfo.ReadLoop: Integer;
+function TSSLInfo.ReadLoop(ReadFirst: Boolean): Integer;
 var
   InBuffers : array[0..1] of TSecBuffer;
   InBuffer  : TSecBufferDesc;
@@ -555,7 +566,8 @@ begin
   OutBuffer.cBuffers := 1;
   OutBuffer.pBuffers := Addr(OutBuffers[0]);
 
-  DoRead := True;
+  // On SEC_I_RENEGOTIATE the handshake message is already in RecvBuffer
+  DoRead := ReadFirst or (RecvCount = 0);
   repeat
     if DoRead then
     begin
@@ -653,7 +665,7 @@ begin
 
   until Error = SEC_E_OK;
   {$IFDEF LOG}WriteLn('[SSL] ReadLoop.OK');{$ENDIF}
-  Result := 0;
+  Result := 1; // success (0 means the socket was closed)
 end;
 
 function TSSLInfo.GetClientCredentials: Boolean;
